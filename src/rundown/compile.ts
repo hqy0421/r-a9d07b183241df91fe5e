@@ -1,4 +1,4 @@
-import { overlaps, regionFor, requireFact, slotWindow } from '../schedule/model.ts';
+import { overlaps, regionFor, requireFact, slotLocal, slotWindow } from '../schedule/model.ts';
 import type { Announcement, Draft, Slot, Station, Window } from '../schedule/model.ts';
 
 export type Segment = Window & {
@@ -6,9 +6,10 @@ export type Segment = Window & {
   kind: 'show' | 'announcement' | 'makeup';
   slotId: string;
   makeupOf?: Slot['makeupOf'];
+  occurrence?: number;
 };
 export type Interruption = Window & { announcementId: string; slotId: string; title: string };
-export type Conflict = { region: string; left: string; right: string };
+export type Conflict = { region: string; left: string; right: string; at: number };
 export type Lane = { region: string; segments: Segment[]; interrupted: Interruption[] };
 export type Compilation = { lanes: Lane[]; conflicts: Conflict[] };
 export type Version = Compilation & { id: string; issuedAt: string };
@@ -36,13 +37,18 @@ export function compile(station: Station, draft: Draft): Compilation {
     const regional = draft.slots.filter(slot => slot.region === region);
     const replaced = new Set(regional.map(slot => slot.replaces));
     const selected = draft.slots.filter(slot => slot.region === '*' && !replaced.has(slot.id)).concat(regional);
-    const segments: Segment[] = selected.map(slot => ({
-      ...slotWindow(station, slot), id: 'slot:' + slot.id, region, title: slot.title,
-      kind: slot.makeupOf ? 'makeup' : 'show', slotId: slot.id, makeupOf: slot.makeupOf
-    })).sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+    const segments: Segment[] = selected.map(slot => {
+      const local = slotLocal(station, slot);
+      return {
+        ...slotWindow(station, slot), id: 'slot:' + slot.id, region, title: slot.title,
+        kind: slot.makeupOf ? 'makeup' : 'show', slotId: slot.id, makeupOf: slot.makeupOf,
+        // Two same-named programmes on a fall-back day share a wall clock but not an instant.
+        occurrence: local.count > 1 ? local.occurrence : undefined
+      };
+    }).sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
     for (let j = 0; j < segments.length; j++) {
       for (let k = j + 1; k < segments.length && segments[k].start < segments[j].end; k++) {
-        conflicts.push({ region, left: segments[j].id, right: segments[k].id });
+        conflicts.push({ region, left: segments[j].id, right: segments[k].id, at: segments[k].start });
       }
     }
     const lane: Lane = { region, segments, interrupted: [] };
@@ -52,7 +58,10 @@ export function compile(station: Station, draft: Draft): Compilation {
     for (const notice of notices) {
       const intersection = applied.filter(previous => overlaps(previous, notice));
       if (intersection.length) {
-        for (const previous of intersection) conflicts.push({ region, left: 'notice:' + previous.id, right: 'notice:' + notice.id });
+        for (const previous of intersection) conflicts.push({
+          region, left: 'notice:' + previous.id, right: 'notice:' + notice.id,
+          at: Math.max(previous.start, notice.start)
+        });
       } else {
         insertAnnouncement(lane, notice);
         applied.push(notice);

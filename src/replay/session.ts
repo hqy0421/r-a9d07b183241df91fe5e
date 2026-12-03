@@ -28,7 +28,8 @@ export function replay(versions: Version[], entries: Entry[], versionId: string,
 }
 
 export function scheduleMakeup(station: Station, draft: Draft, versions: Version[], entries: Entry[],
-  selection: { version: string; region: string; segment: string; date: string; time: string }, now: string) {
+  selection: { version: string; region: string; segment: string; date: string; time: string; occurrence?: number },
+  now: string) {
   const origin = versionFor(versions, selection.version);
   const existing = compare(origin, selection.region, entries).rows.find(row => row.segment.id === selection.segment);
   requireFact(existing && existing.segment.kind === 'show' && existing.missing.length, '请选择仍有缺口的原节目');
@@ -38,7 +39,8 @@ export function scheduleMakeup(station: Station, draft: Draft, versions: Version
   const slot: Slot = {
     id, title: '补播 · ' + existing.segment.title, date: selection.date, time: selection.time,
     minutes: (existing.segment.end - existing.segment.start) / 60000, region: selection.region,
-    makeupOf: { version: selection.version, segment: selection.segment }
+    makeupOf: { version: selection.version, segment: selection.segment },
+    occurrence: selection.occurrence
   };
   requireFact(slotWindow(station, slot).start >= existing.segment.end, '补播须排在原切片结束之后');
   upsertSlot(station, draft, slot);

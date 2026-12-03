@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createDesk } from '../src/desk/server.ts';
-import { localStart } from '../src/schedule/model.ts';
+import { localStart, occurrences } from '../src/schedule/model.ts';
 
 const stamp = (time: string) => Date.parse('2026-11-01T' + time + ':00Z');
 
@@ -37,6 +37,74 @@ test('strict local times distinguish ambiguous and nonexistent times', () => {
   assert.equal(localStart('2026-11-01', '21:20', 'Asia/Shanghai'), stamp('13:20'));
 });
 
+test('a repeated local time is selectable per occurrence', () => {
+  assert.equal(occurrences('2026-11-01', '01:30', 'America/Chicago'), 2);
+  assert.equal(localStart('2026-11-01', '01:30', 'America/Chicago', 1), stamp('06:30'));
+  assert.equal(localStart('2026-11-01', '01:30', 'America/Chicago', 2), stamp('07:30'));
+  assert.throws(() => localStart('2026-11-01', '01:30', 'America/Chicago', 3), /重复/);
+  assert.throws(() => localStart('2026-11-01', '01:30', 'America/Chicago', 0), /重复/);
+  assert.throws(() => localStart('2026-11-01', '13:00', 'America/Chicago', 2), /只出现一次/);
+});
+
+test('fall-back day: both 01:30 airings issue together and evidence stays per occurrence', async t => {
+  const { api, close } = await start();
+  t.after(close);
+
+  // Same wall clock, same name, two distinct instants: both must be schedulable.
+  const dawn = (id: string, occurrence: number) => api('slot', {
+    id, title: '凌晨巡线', date: '2026-11-01', time: '01:30', minutes: 30, region: 'prairie', occurrence
+  });
+  // Without a chosen occurrence the ambiguous local time is refused.
+  await api('slot', { id: 'dawnx', title: '凌晨巡线', date: '2026-11-01',
+    time: '01:30', minutes: 30, region: 'prairie' }, 400);
+  assert.deepEqual((await dawn('dawn1', 1)).conflicts, []);
+  assert.deepEqual((await dawn('dawn2', 2)).conflicts, []);
+
+  // Real overlap is judged by the resolved instant, not the shared wall clock.
+  assert.deepEqual((await api('slot', { id: 'dupe', title: '凌晨巡线', date: '2026-11-01',
+    time: '01:30', minutes: 30, region: 'prairie', occurrence: 1 })).conflicts,
+    [{ region: 'prairie', left: 'slot:dawn1', right: 'slot:dupe', at: stamp('06:30') }]);
+  assert.deepEqual((await api('slot', { id: 'dupe', title: '凌晨巡线', date: '2026-11-01',
+    time: '01:30', minutes: 30, region: 'prairie', occurrence: 2 })).conflicts,
+    [{ region: 'prairie', left: 'slot:dawn2', right: 'slot:dupe', at: stamp('07:30') }]);
+  await api('slot', { id: 'dupe', title: '凌晨巡线', date: '2026-11-01',
+    time: '03:30', minutes: 30, region: 'prairie' });
+
+  const v2 = await api('publish', {});
+  assert.equal(v2.id, 'v2');
+  const lane = (await api('desk')).lanes.find(({ region }: { region: string }) => region === 'prairie');
+  const assigned = lane.segments.filter(({ slotId }: { slotId: string }) => slotId === 'dawn1' || slotId === 'dawn2');
+  assert.deepEqual(assigned.map(({ slotId, occurrence, start }: { slotId: string; occurrence: number; start: number }) =>
+    [slotId, occurrence, start]), [['dawn1', 1, stamp('06:30')], ['dawn2', 2, stamp('07:30')]]);
+
+  // A receipt for only the second 01:30 leaves the first missing.
+  const plan = (await api('replay?version=v2&region=prairie')).rows;
+  const receipt = { version: 'v2', region: 'prairie', segment: 'slot:dawn2', source: '设备回执' };
+  await api('receipt', { ...receipt, id: 'r2', start: stamp('07:30'), end: stamp('08:00') });
+  const after = (await api('replay?version=v2&region=prairie')).rows
+    .filter(({ segment }: { segment: { slotId: string } }) => segment.slotId === 'dawn1' || segment.slotId === 'dawn2');
+  assert.deepEqual(after.map(({ segment, status }: { segment: { slotId: string; occurrence: number }; status: string }) =>
+    [segment.slotId, segment.occurrence, status]),
+  [['dawn1', 1, 'missing'], ['dawn2', 2, 'covered']]);
+
+  // Revising one airing keeps the other's issued occurrence and its receipt legible.
+  await api('slot', { id: 'dawn1', title: '凌晨巡线（修订）', date: '2026-11-01',
+    time: '01:30', minutes: 20, region: 'prairie', occurrence: 1 });
+  const v3 = await api('publish', {});
+  assert.equal(v3.id, 'v3');
+  const revised = (await api('replay?version=v3&region=prairie')).rows
+    .filter(({ segment }: { segment: { slotId: string } }) => segment.slotId === 'dawn1' || segment.slotId === 'dawn2');
+  assert.deepEqual(revised.map(({ segment, status }: { segment: { slotId: string; occurrence: number }; status: string }) =>
+    [segment.slotId, segment.occurrence, status]),
+  [['dawn1', 1, 'missing'], ['dawn2', 2, 'missing']]);
+  // The frozen v2 still remembers both originally assigned occurrences.
+  const frozen = (await api('replay?version=v2&region=prairie')).rows
+    .filter(({ segment }: { segment: { slotId: string } }) => segment.slotId === 'dawn1' || segment.slotId === 'dawn2');
+  assert.deepEqual(frozen.map(({ segment }: { segment: { slotId: string; occurrence: number } }) =>
+    [segment.slotId, segment.occurrence]), [['dawn1', 1], ['dawn2', 2]]);
+  assert.equal(plan.length > revised.length, true);
+});
+
 test('served controls, regional compilation, chronological conflicts, and frozen publishing', async t => {
   const { base, api, close } = await start();
   t.after(close);
@@ -56,7 +124,8 @@ test('served controls, regional compilation, chronological conflicts, and frozen
   const newSlot = { id: 'localfollow', title: '下班前简报', date: '2026-11-02',
     time: '00:10', minutes: 20, region: 'harbor' };
   const blocked = await api('slot', newSlot);
-  assert.deepEqual(blocked.conflicts, [{ region: 'harbor', left: 'slot:night', right: 'slot:localfollow' }]);
+  assert.deepEqual(blocked.conflicts, [{ region: 'harbor', left: 'slot:night', right: 'slot:localfollow',
+    at: stamp('16:10') }]);
   await api('publish', {}, 400);
   await api('slot', { ...newSlot, time: '00:15' });
   assert.equal((await api('publish', {})).id, 'v2');

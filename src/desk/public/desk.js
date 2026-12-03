@@ -37,15 +37,81 @@ function selectedRegion() {
   return desk.station.regions.find(candidate => candidate.id === region.value);
 }
 
-function time(epoch) {
+function zoneOf(regionId) {
+  if (regionId === '*') return desk.station.networkZone;
+  return desk.station.regions.find(candidate => candidate.id === regionId)?.zone;
+}
+
+function partsAt(epoch, zone) {
+  return Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(epoch).map(part => [part.type, part.value]));
+}
+
+// Mirrors the server so the editor can offer both repeated local times before saving.
+function localCandidates(date, time, zone) {
+  if (!date || !time || !zone) return [];
+  const nominal = Date.parse(date + 'T' + time + ':00Z');
+  if (!Number.isFinite(nominal)) return [];
+  const offsets = new Set();
+  for (const delta of [-86400000, 0, 86400000]) {
+    const epoch = nominal + delta;
+    const part = partsAt(epoch, zone);
+    offsets.add(Date.parse(part.year + '-' + part.month + '-' + part.day + 'T' + part.hour + ':' + part.minute + ':00Z') - epoch);
+  }
+  return [...offsets].map(offset => nominal - offset).filter(epoch => {
+    const part = partsAt(epoch, zone);
+    return part.year + '-' + part.month + '-' + part.day === date && part.hour + ':' + part.minute === time;
+  }).toSorted((a, b) => a - b);
+}
+
+function offsetLabel(epoch, zone) {
   return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: selectedRegion().zone, year: 'numeric', month: '2-digit', day: '2-digit',
+    timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
+  }).format(epoch);
+}
+
+function fillOccurrence(select, regionId, date, time) {
+  const zone = zoneOf(regionId);
+  if (!zone || !date || !time) return options(select, [['', '—']]);
+  const hits = localCandidates(date, time, zone);
+  if (!hits.length) return options(select, [['', '该本地时刻不存在']]);
+  if (hits.length === 1) return options(select, [['', '该本地时刻仅出现一次']]);
+  options(select, hits.map((epoch, index) => [String(index + 1), '第 ' + (index + 1) + ' 次 · ' + offsetLabel(epoch, zone)]));
+}
+
+function syncSlotOccurrence() {
+  const fields = slot.elements;
+  fillOccurrence(element('slot-occurrence'), fields.region.value, fields.date.value, fields.time.value);
+}
+
+function syncMakeupOccurrence() {
+  const fields = element('makeup').elements;
+  fillOccurrence(element('makeup-occurrence'), region.value, fields.date.value, fields.time.value);
+}
+
+function formatClock(epoch, zone) {
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
   }).format(epoch);
 }
 
+function time(epoch) {
+  return formatClock(epoch, selectedRegion().zone);
+}
+
+function segmentName(segment) {
+  return segment.occurrence ? segment.title + '（第 ' + segment.occurrence + ' 次）' : segment.title;
+}
+
 function windowLabel(item) {
   return time(item.start) + ' 至 ' + time(item.end);
+}
+
+function segmentWindowLabel(segment) {
+  return (segment.occurrence ? '第 ' + segment.occurrence + ' 次 · ' : '') + windowLabel(segment);
 }
 
 function list(values) {
@@ -76,8 +142,20 @@ function renderDraft() {
   const lane = desk.lanes.find(candidate => candidate.region === region.value);
   const conflicts = element('conflicts');
   conflicts.replaceChildren();
-  if (desk.conflicts.length) conflicts.append(list(desk.conflicts.map(({ region, left, right }) =>
-    desk.station.regions.find(item => item.id === region).label + '：' + left + ' 与 ' + right + ' 重叠')));
+  if (desk.conflicts.length) conflicts.append(list(desk.conflicts.map(conflict => {
+    const target = desk.lanes.find(item => item.region === conflict.region);
+    const named = id => target?.segments.find(segment => segment.id === id);
+    const describe = id => {
+      const segment = named(id);
+      if (!segment) return id;
+      const label = segment.kind === 'announcement' ? segment.title : segmentName(segment);
+      return label + ' · ' + segmentWindowLabel(segment);
+    };
+    const zone = desk.station.regions.find(item => item.id === conflict.region)?.zone ??
+      desk.station.networkZone;
+    return desk.station.regions.find(item => item.id === conflict.region).label + '：' +
+      describe(conflict.left) + ' 与 ' + describe(conflict.right) + ' 重叠于 ' + formatClock(conflict.at, zone);
+  })));
   element('publish').disabled = desk.conflicts.length !== 0 || busy;
   const timeline = element('timeline');
   timeline.replaceChildren();
@@ -86,8 +164,8 @@ function renderDraft() {
     const start = lane.segments[0].start;
     const span = Math.max(...lane.segments.map(segment => segment.end)) - start;
     for (const segment of lane.segments) {
-      const part = node('div', segment.title, 'segment ' + segment.kind);
-      part.title = segment.title + ' · ' + windowLabel(segment);
+      const part = node('div', segmentName(segment), 'segment ' + segment.kind);
+      part.title = segmentName(segment) + ' · ' + windowLabel(segment);
       part.style.left = (100 * (segment.start - start) / span) + '%';
       part.style.width = (100 * (segment.end - segment.start) / span) + '%';
       track.append(part);
@@ -96,7 +174,7 @@ function renderDraft() {
   }
   const kinds = { show: '节目', announcement: '公告', makeup: '补播' };
   element('draft-table').replaceChildren(table(['节目', '类型', '区域本地时段'], lane.segments.map(segment =>
-    [segment.title, kinds[segment.kind], windowLabel(segment)])));
+    [segmentName(segment), kinds[segment.kind], segmentWindowLabel(segment)])));
 }
 
 let replayRequest = 0;
@@ -113,25 +191,27 @@ async function renderReplay() {
     ' · 截至凭证 #' + playback.through;
   const names = { covered: '完整', partial: '部分', missing: '缺播' };
   const rows = playback.rows.map(row => [
-    row.segment.title, windowLabel(row.segment), node('span', names[row.status], row.status),
+    segmentName(row.segment), segmentWindowLabel(row.segment), node('span', names[row.status], row.status),
     list(row.missing.map(windowLabel)), list(row.outside.map(windowLabel)),
     list(row.receipts.map(entry => '#' + entry.sequence + ' ' + entry.id + ' · ' + entry.source + ' · ' + windowLabel(entry)))
   ]);
   element('comparison').replaceChildren(table(['计划片段', '计划时间', '覆盖', '缺口', '超出计划', '实播凭证'], rows));
   const interrupted = element('interruptions');
   interrupted.replaceChildren();
-  if (playback.interrupted.length) interrupted.append(node('p', '公告切入'), list(playback.interrupted.map(item =>
-    item.title + ' · ' + windowLabel(item) + ' · 公告 ' + item.announcementId)));
+  if (playback.interrupted.length) interrupted.append(node('p', '公告切入'), list(playback.interrupted.map(item => {
+    const plan = playback.rows.find(row => row.segment.slotId === item.slotId);
+    return (plan ? segmentName(plan.segment) : item.title) + ' · ' + windowLabel(item) + ' · 公告 ' + item.announcementId;
+  })));
   const unmatched = element('unmatched');
   unmatched.replaceChildren();
   if (playback.unmatched.length) unmatched.append(node('p', '无计划切片的凭证'), list(playback.unmatched.map(entry =>
     '#' + entry.sequence + ' ' + entry.id + ' · ' + entry.source + ' · ' + windowLabel(entry))));
-  const segments = playback.rows.map(row => [row.segment.id, row.segment.title + ' · ' + windowLabel(row.segment)]);
+  const segments = playback.rows.map(row => [row.segment.id, segmentName(row.segment) + ' · ' + windowLabel(row.segment)]);
   options(element('simulate').elements.segment, segments);
   options(element('receipt').elements.segment, [['', '计划外实播']].concat(segments));
   options(element('makeup').elements.segment, playback.rows
     .filter(row => row.segment.kind === 'show' && row.missing.length)
-    .map(row => [row.segment.id, row.segment.title + ' · ' + windowLabel(row.segment)]));
+    .map(row => [row.segment.id, segmentName(row.segment) + ' · ' + windowLabel(row.segment)]));
   replayContext = current;
 }
 
@@ -151,6 +231,8 @@ async function refresh(selectVersion) {
     .filter(item => item.region === '*').map(item => [item.id, item.title])));
   if (!slot.elements.date.value) slot.elements.date.value = desk.sampleDay;
   if (!element('makeup').elements.date.value) element('makeup').elements.date.value = desk.sampleDay;
+  syncSlotOccurrence();
+  syncMakeupOccurrence();
   renderDraft();
   await renderReplay();
 }
@@ -161,6 +243,8 @@ function populateSlot() {
   for (const key of ['id', 'title', 'region', 'date', 'time', 'minutes', 'replaces']) {
     slot.elements[key].value = fields[key] ?? '';
   }
+  syncSlotOccurrence();
+  if (selected?.occurrence && slot.elements.occurrence.value) slot.elements.occurrence.value = String(selected.occurrence);
 }
 
 async function mutate(path, body, message, openNew = false) {
@@ -212,11 +296,19 @@ function showError(error) {
 }
 
 element('edit-slot').addEventListener('change', populateSlot);
+slot.elements.region.addEventListener('change', syncSlotOccurrence);
+slot.elements.date.addEventListener('change', syncSlotOccurrence);
+slot.elements.time.addEventListener('change', syncSlotOccurrence);
+const makeupForm = element('makeup');
+makeupForm.elements.date.addEventListener('change', syncMakeupOccurrence);
+makeupForm.elements.time.addEventListener('change', syncMakeupOccurrence);
+region.addEventListener('change', () => { syncMakeupOccurrence(); syncSlotOccurrence(); });
 element('publish').addEventListener('click', () => mutate('/api/publish', {}, '已签发节目单', true));
 region.addEventListener('change', () => { renderDraft(); renderReplay().catch(showError); });
 version.addEventListener('change', () => renderReplay().catch(showError));
 through.addEventListener('change', () => renderReplay().catch(showError));
-bind('slot', body => mutate('/api/slot', { ...body, minutes: Number(body.minutes) }, '节目草稿已保存'));
+bind('slot', body => mutate('/api/slot', { ...body, minutes: Number(body.minutes),
+  occurrence: body.occurrence === '' ? undefined : Number(body.occurrence) }, '节目草稿已保存'));
 bind('notice', body => mutate('/api/notice', {
   ...body, start: utc(body.start), end: utc(body.end), publish: body.publish === 'on'
 }, '公告已提交', body.publish === 'on'));
@@ -226,5 +318,7 @@ bind('receipt', body => mutate('/api/receipt', context({
 bind('simulate', body => mutate('/api/simulate', context({
   ...body, delay: Number(body.delay), trim: Number(body.trim)
 }), '实播凭证已生成'));
-bind('makeup', body => mutate('/api/makeup', context(body), '补播版已签发', true));
+bind('makeup', body => mutate('/api/makeup', context({
+  ...body, occurrence: body.occurrence === '' ? undefined : Number(body.occurrence)
+}), '补播版已签发', true));
 refresh().catch(showError);

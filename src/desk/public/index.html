@@ -28,6 +28,7 @@
           <label>节目区域 <select name="region" data-regions></select></label>
           <label>本地日期 <input name="date" type="date" required></label>
           <label>本地时刻 <input name="time" type="time" required></label>
+          <label>重复时刻 <select name="occurrence" id="slot-occurrence"></select></label>
           <label>时长（分钟） <input name="minutes" type="number" min="1" max="360" value="20" required></label>
           <label>替换联播 <select name="replaces" id="replaces"></select></label>
           <button>保存并预览</button>
@@ -83,6 +84,7 @@
           <label>缺播或部分实播节目 <select name="segment" required></select></label>
           <label>区域本地日期 <input name="date" type="date" required></label>
           <label>区域本地时刻 <input name="time" type="time" required></label>
+          <label>重复时刻 <select name="occurrence" id="makeup-occurrence"></select></label>
           <button>签发补播版</button>
         </form>
       </details>

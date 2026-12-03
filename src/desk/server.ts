@@ -83,7 +83,9 @@ export function createDesk({ file, now = () => new Date().toISOString() }: { fil
               requireFact(!original?.makeupOf, '已生成的补播档不能在节目编辑器覆盖');
               upsertSlot(station, draft, { id, title: string(body.title), region: string(body.region),
                 date: string(body.date), time: string(body.time), minutes: number(body.minutes),
-                replaces: body.replaces ? string(body.replaces) : undefined });
+                replaces: body.replaces ? string(body.replaces) : undefined,
+                occurrence: body.occurrence === undefined || body.occurrence === null || body.occurrence === ''
+                  ? undefined : number(body.occurrence) });
               return compile(station, draft);
             }
             case '/api/notice': {
@@ -104,7 +106,9 @@ export function createDesk({ file, now = () => new Date().toISOString() }: { fil
             case '/api/makeup':
               return scheduleMakeup(station, draft, versions, entries, {
                 version: string(body.version), region: string(body.region), segment: string(body.segment),
-                date: string(body.date), time: string(body.time)
+                date: string(body.date), time: string(body.time),
+                occurrence: body.occurrence === undefined || body.occurrence === null || body.occurrence === ''
+                  ? undefined : number(body.occurrence)
               }, time);
           }
         });
